@@ -1,0 +1,346 @@
+import { createClient } from '@supabase/supabase-js';
+import './style.css';
+
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
+const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+const configured = Boolean(SUPABASE_URL && SUPABASE_KEY);
+const supabase = configured ? createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+
+const state = {
+  session: null, profile: null, tracks: [], genres: [], likes: new Set(),
+  currentTrack: null, audio: new Audio(), signedUrl: null, viewSession: null,
+  viewRecorded: false, viewTimer: null, activeTab: 'discover', loading: false,
+  artistTotals: [], artistTracks: [], applications: [], search: '', selectedGenre: 'all'
+};
+
+const app = document.querySelector('#app');
+const esc = (value='') => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const initials = value => String(value || 'BN').trim().slice(0,2).toUpperCase();
+const fmtTime = seconds => {
+  if (!Number.isFinite(seconds)) return '0:00';
+  return `${Math.floor(seconds/60)}:${String(Math.floor(seconds%60)).padStart(2,'0')}`;
+};
+const money = amount => new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(amount || 0));
+const notify = message => {
+  const el = document.querySelector('#toast');
+  if (!el) return;
+  el.textContent = message; el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 3200);
+};
+const setBusy = (busy, label='Working…') => {
+  state.loading = busy;
+  const el = document.querySelector('#busy');
+  if (el) { el.hidden = !busy; el.textContent = label; }
+};
+const getError = error => error?.message || 'Something went wrong. Please try again.';
+const isArtist = () => ['artist','admin'].includes(state.profile?.account_role) && state.profile?.artist_status === 'approved';
+const isAdmin = () => state.profile?.account_role === 'admin';
+
+async function boot() {
+  if (!configured) { renderSetup(); return; }
+  const { data: { session } } = await supabase.auth.getSession();
+  state.session = session;
+  if (session) await loadProfile();
+  await loadPublicData();
+  supabase.auth.onAuthStateChange(async (_event, session) => {
+    state.session = session;
+    if (session) await loadProfile(); else state.profile = null;
+    await loadPublicData(); render();
+  });
+  render();
+}
+
+function renderSetup() {
+  app.innerHTML = `<main class="setup"><div class="brand-mark">BN</div><p class="eyebrow">BLUE NOTE ENTERTAINMENT</p><h1>One small setup step.</h1><p>Add your Supabase project URL and publishable key to <code>.env</code>, then restart the development server.</p><pre>VITE_SUPABASE_URL=…\nVITE_SUPABASE_PUBLISHABLE_KEY=…</pre></main>`;
+}
+
+async function loadProfile() {
+  if (!state.session) return;
+  const { data, error } = await supabase.from('profiles').select('*').eq('id', state.session.user.id).maybeSingle();
+  if (error) throw error;
+  state.profile = data;
+}
+
+async function loadPublicData() {
+  const [{data: tracks, error: trackError}, {data: genres}] = await Promise.all([
+    supabase.from('tracks').select('id,artist_id,title,description,audio_path,cover_path,duration_seconds,genre_id,status,created_at').eq('status','published').order('published_at',{ascending:false}),
+    supabase.from('genres').select('id,name,slug').order('name')
+  ]);
+  if (trackError) throw trackError;
+  state.tracks = tracks || []; state.genres = genres || [];
+  const artistIds = [...new Set(state.tracks.map(t => t.artist_id).filter(Boolean))];
+  if (artistIds.length) {
+    const {data: artists} = await supabase.from('profiles').select('id,display_name,username').in('id', artistIds);
+    state.artistNames = Object.fromEntries((artists || []).map(p => [p.id, p.display_name || p.username || 'BlueNote artist']));
+  } else state.artistNames = {};
+  if (state.session) {
+    const {data: likes} = await supabase.from('track_likes').select('track_id').eq('user_id',state.session.user.id);
+    state.likes = new Set((likes || []).map(x => x.track_id));
+  } else state.likes = new Set();
+}
+
+async function loadArtistDashboard() {
+  if (!state.session || !isArtist()) return;
+  const [totals, tracks, settings] = await Promise.all([
+    supabase.from('artist_track_view_totals').select('track_id,qualified_views,views_today').eq('artist_id',state.session.user.id),
+    supabase.from('tracks').select('id,title,status,duration_seconds,created_at,cover_path,rejection_note').eq('artist_id',state.session.user.id).order('created_at',{ascending:false}),
+    supabase.from('platform_monetization_settings').select('currency_code,usd_per_1000_qualified_views,payouts_enabled,account_actions_enabled').maybeSingle()
+  ]);
+  if (totals.error) throw totals.error;
+  if (tracks.error) throw tracks.error;
+  state.artistTotals = totals.data || [];
+  state.artistTracks = tracks.data || [];
+  state.monetization = settings.data || null;
+}
+
+async function getTrackUrl(track) {
+  const {data,error} = await supabase.storage.from('track-audio').createSignedUrl(track.audio_path,3600);
+  if (error) throw error;
+  return data.signedUrl;
+}
+
+async function playTrack(track) {
+  if (!state.session) { notify('Sign in to play music.'); openAuth('signin'); return; }
+  try {
+    stopViewTimer();
+    const url = await getTrackUrl(track);
+    state.currentTrack = track;
+    state.signedUrl = url;
+    state.viewSession = crypto.randomUUID();
+    state.viewRecorded = false;
+    state.audio.pause(); state.audio.src = url;
+    await state.audio.play();
+    renderPlayer();
+    notify(`Now playing ${track.title}`);
+  } catch (error) { notify(getError(error)); }
+}
+
+function stopViewTimer() {
+  if (state.viewTimer) clearTimeout(state.viewTimer);
+  state.viewTimer = null;
+}
+async function maybeRecordView() {
+  if (state.viewRecorded || !state.currentTrack || !state.session || state.currentTrack.artist_id === state.session.user.id) return;
+  const duration = Number(state.currentTrack.duration_seconds || state.audio.duration || 60);
+  const threshold = Math.max(10, Math.min(30, Math.ceil(duration * 0.5)));
+  const played = Math.floor(state.audio.currentTime || 0);
+  if (played < threshold) return;
+  const {data,error} = await supabase.rpc('record_track_view', {
+    p_track_id: state.currentTrack.id,
+    p_playback_session_id: state.viewSession,
+    p_played_seconds: played
+  });
+  if (error) { console.error('View recording failed:',error); return; }
+  state.viewRecorded = Boolean(data);
+  if (state.viewRecorded) console.info('Qualified view recorded.');
+}
+function scheduleViewCheck() {
+  stopViewTimer();
+  if (!state.currentTrack || state.viewRecorded) return;
+  const duration = Number(state.currentTrack.duration_seconds || state.audio.duration || 60);
+  const threshold = Math.max(10, Math.min(30, Math.ceil(duration * 0.5)));
+  const remaining = Math.max(0, threshold - Math.floor(state.audio.currentTime || 0));
+  state.viewTimer = setTimeout(maybeRecordView, Math.max(0.5,remaining) * 1000);
+}
+
+state.audio.addEventListener('playing',scheduleViewCheck);
+state.audio.addEventListener('timeupdate',() => {
+  if (!state.viewRecorded && state.currentTrack && !state.audio.paused) {
+    const duration = Number(state.currentTrack.duration_seconds || state.audio.duration || 60);
+    const threshold = Math.max(10, Math.min(30, Math.ceil(duration * 0.5)));
+    if (state.audio.currentTime >= threshold) maybeRecordView();
+  }
+  renderPlayerProgress();
+});
+state.audio.addEventListener('pause',stopViewTimer);
+state.audio.addEventListener('ended',() => { stopViewTimer(); renderPlayer(); });
+state.audio.addEventListener('error',() => notify('This audio file could not be played.'));
+
+async function toggleLike(trackId) {
+  if (!state.session) { openAuth('signin'); return; }
+  if (state.likes.has(trackId)) {
+    const {error} = await supabase.from('track_likes').delete().eq('track_id',trackId).eq('user_id',state.session.user.id);
+    if (error) return notify(getError(error));
+    state.likes.delete(trackId);
+  } else {
+    const {error} = await supabase.from('track_likes').insert({track_id:trackId,user_id:state.session.user.id});
+    if (error) return notify(getError(error));
+    state.likes.add(trackId);
+  }
+  render();
+}
+
+async function signIn(form) {
+  const fd = new FormData(form);
+  setBusy(true,'Signing you in…');
+  const {error} = await supabase.auth.signInWithPassword({email:fd.get('email'),password:fd.get('password')});
+  setBusy(false);
+  if (error) return notify(getError(error));
+  closeModal(); notify('Welcome back.');
+}
+async function signUp(form) {
+  const fd = new FormData(form);
+  setBusy(true,'Creating your account…');
+  const {error} = await supabase.auth.signUp({
+    email:fd.get('email'), password:fd.get('password'),
+    options:{data:{display_name:fd.get('display_name')}}
+  });
+  setBusy(false);
+  if (error) return notify(getError(error));
+  closeModal(); notify('Account created. Check your email if confirmation is required.');
+}
+async function signOut() {
+  await supabase.auth.signOut(); state.audio.pause(); state.audio.src=''; state.currentTrack=null;
+  state.session=null; state.profile=null; state.activeTab='discover'; render();
+}
+
+function openAuth(mode='signin') {
+  const signup = mode === 'signup';
+  showModal(`<div class="modal-head"><div><p class="eyebrow">YOUR MUSIC SPACE</p><h2>${signup?'Create an account':'Welcome back'}</h2></div><button class="icon-btn" data-close>×</button></div>
+    <form id="auth-form" class="form-stack">
+      ${signup?'<label>Your name<input name="display_name" required maxlength="70" placeholder="Display name"></label>':''}
+      <label>Email address<input name="email" type="email" required autocomplete="email" placeholder="you@example.com"></label>
+      <label>Password<input name="password" type="password" required minlength="8" autocomplete="${signup?'new-password':'current-password'}" placeholder="At least 8 characters"></label>
+      <button class="btn primary wide" type="submit">${signup?'Create account':'Sign in'}</button>
+    </form><p class="form-switch">${signup?'Already have an account?':'New to BlueNote?'} <button class="text-btn" id="switch-auth">${signup?'Sign in':'Create account'}</button></p>`);
+  document.querySelector('#auth-form').addEventListener('submit',e=>{e.preventDefault();signup?signUp(e.currentTarget):signIn(e.currentTarget)});
+  document.querySelector('#switch-auth').addEventListener('click',()=>openAuth(signup?'signin':'signup'));
+}
+
+function showModal(html) {
+  const host=document.querySelector('#modal-root'); host.innerHTML=`<div class="modal-backdrop" data-backdrop><section class="modal">${html}</section></div>`;
+  host.querySelector('[data-close]')?.addEventListener('click',closeModal);
+  host.querySelector('[data-backdrop]')?.addEventListener('click',e=>{if(e.target===e.currentTarget)closeModal()});
+}
+function closeModal(){document.querySelector('#modal-root').innerHTML='';}
+
+function render() {
+  const user=state.profile;
+  app.innerHTML=`
+    <div class="app-shell">
+      <header class="topbar"><a class="brand" href="#" data-tab="discover"><span class="brand-mark">BN</span><span>BlueNote<span class="brand-light">.</span></span></a>
+        <nav class="main-nav"><button data-tab="discover" class="${state.activeTab==='discover'?'active':''}">Discover</button>${state.session?`<button data-tab="library" class="${state.activeTab==='library'?'active':''}">Your library</button>`:''}${isArtist()?`<button data-tab="artist" class="${state.activeTab==='artist'?'active':''}">Artist studio</button>`:''}</nav>
+        <div class="top-actions">${user?`<span class="user-chip">${esc(user.display_name||user.username||'Listener')}</span><button class="btn subtle" id="signout">Sign out</button>`:`<button class="btn subtle" id="signin">Sign in</button><button class="btn primary" id="signup">Join free</button>`}</div>
+      </header>
+      <main class="main-content">${state.activeTab==='artist'?renderArtist():state.activeTab==='library'?renderLibrary():renderDiscover()}</main>
+      <footer class="footer"><span>© ${new Date().getFullYear()} BlueNote Entertainment</span><span>Music moves us.</span></footer>
+      <div class="player-wrap" id="player-wrap">${renderPlayerMarkup()}</div>
+      <div id="busy" class="busy" hidden></div><div id="toast" class="toast"></div><div id="modal-root"></div>
+    </div>`;
+  document.querySelectorAll('[data-tab]').forEach(el=>el.addEventListener('click',e=>{e.preventDefault();state.activeTab=el.dataset.tab;render()}));
+  document.querySelector('#signin')?.addEventListener('click',()=>openAuth('signin'));
+  document.querySelector('#signup')?.addEventListener('click',()=>openAuth('signup'));
+  document.querySelector('#hero-join')?.addEventListener('click',()=>openAuth('signup'));
+  document.querySelector('#signout')?.addEventListener('click',signOut);
+  document.querySelectorAll('[data-play]').forEach(el=>el.addEventListener('click',()=>playTrack(state.tracks.find(t=>t.id===el.dataset.play))));
+  document.querySelectorAll('[data-like]').forEach(el=>el.addEventListener('click',()=>toggleLike(el.dataset.like)));
+  document.querySelector('#artist-apply')?.addEventListener('click',openArtistApplication);
+  document.querySelector('#artist-upload')?.addEventListener('submit',uploadTrack);
+  document.querySelector('#track-search')?.addEventListener('input',e=>{state.search=e.target.value;renderTrackGrid()});
+  document.querySelector('#genre-filter')?.addEventListener('change',e=>{state.selectedGenre=e.target.value;renderTrackGrid()});
+  document.querySelector('#player-toggle')?.addEventListener('click',togglePlayback);
+  document.querySelector('#player-close')?.addEventListener('click',()=>{state.audio.pause();state.audio.src='';state.currentTrack=null;renderPlayer()});
+  document.querySelector('#player-seek')?.addEventListener('input',e=>{if(Number.isFinite(state.audio.duration))state.audio.currentTime=Number(e.target.value)});
+  document.querySelector('#artist-refresh')?.addEventListener('click',async()=>{await loadArtistDashboard();render()});
+  document.querySelector('#artist-app-form')?.addEventListener('submit',submitArtistApplication);
+  document.querySelectorAll('[data-tab]').forEach(el=>{});
+  renderPlayer();
+}
+
+function renderDiscover() {
+  return `<section class="hero"><div class="hero-copy"><p class="eyebrow">FIND YOUR NEXT FAVOURITE</p><h1>Good music.<br><span>No boundaries.</span></h1><p>Discover fresh sounds, follow the artists you love and keep the music moving.</p><div class="hero-actions"><a class="btn primary" href="#music">Explore music <span>↘</span></a>${state.session?'': '<button class="btn ghost" id="hero-join">Create free account</button>'}</div></div><div class="hero-art"><div class="vinyl"><div class="vinyl-label">BN</div></div><div class="hero-note">NOW PLAYING<br><b>YOUR NEXT OBSESSION</b></div></div></section>
+    <section id="music" class="section"><div class="section-head"><div><p class="eyebrow">THE SOUND OF RIGHT NOW</p><h2>Explore tracks</h2></div><span class="muted">${state.tracks.length} published ${state.tracks.length===1?'track':'tracks'}</span></div>
+    <div class="filters"><input id="track-search" type="search" placeholder="Search tracks or artists…" value="${esc(state.search)}"><select id="genre-filter"><option value="all">All genres</option>${state.genres.map(g=>`<option value="${g.id}" ${state.selectedGenre===g.id?'selected':''}>${esc(g.name)}</option>`).join('')}</select></div><div id="track-grid">${trackGridHtml()}</div></section>
+    <section class="artist-cta"><div><p class="eyebrow">MADE SOMETHING GOOD?</p><h2>Your sound deserves a stage.</h2><p>Apply to become a BlueNote artist and share your music with listeners.</p></div><button class="btn light" id="artist-apply">${state.profile?.artist_status==='pending'?'Application pending':'Become an artist'} ↗</button></section>`;
+}
+function trackGridHtml() {
+  const filtered=state.tracks.filter(t=>(!state.search || t.title.toLowerCase().includes(state.search.toLowerCase()))&&(state.selectedGenre==='all'||t.genre_id===state.selectedGenre));
+  if (!filtered.length) return `<div class="empty-state"><div class="empty-icon">♫</div><h3>${state.tracks.length?'No matching tracks':'The stage is warming up.'}</h3><p>${state.tracks.length?'Try another search or genre.':'No published tracks yet. New music will appear here when artists release it.'}</p></div>`;
+  return `<div class="track-grid">${filtered.map(trackCard).join('')}</div>`;
+}
+function renderTrackGrid(){const grid=document.querySelector('#track-grid');if(grid)grid.innerHTML=trackGridHtml();document.querySelectorAll('[data-play]').forEach(el=>el.addEventListener('click',()=>playTrack(state.tracks.find(t=>t.id===el.dataset.play))));document.querySelectorAll('[data-like]').forEach(el=>el.addEventListener('click',()=>toggleLike(el.dataset.like)));}
+function trackCard(t) {
+  const liked=state.likes.has(t.id), cover=t.cover_path?supabase.storage.from('track-covers').getPublicUrl(t.cover_path).data.publicUrl:'';
+  const genre=state.genres.find(g=>g.id===t.genre_id)?.name||'New release';
+  return `<article class="track-card"><div class="cover ${cover?'has-cover':''}" ${cover?`style="background-image:url('${esc(cover)}')"`:''}><span class="cover-stamp">BN</span><button class="play-float" data-play="${t.id}" aria-label="Play ${esc(t.title)}">▶</button></div><div class="track-meta"><div><p class="track-genre">${esc(genre)}</p><h3>${esc(t.title)}</h3><p class="track-by">${esc(state.artistNames[t.artist_id] || 'BlueNote artist')}</p></div><button class="like-btn ${liked?'liked':''}" data-like="${t.id}" aria-label="Like track">${liked?'♥':'♡'}</button></div><span class="track-duration">${fmtTime(t.duration_seconds)}</span></article>`;
+}
+function renderLibrary() {
+  const liked=state.tracks.filter(t=>state.likes.has(t.id));
+  return `<section class="page-heading"><p class="eyebrow">YOUR PERSONAL COLLECTION</p><h1>Your library</h1><p>Tracks you have saved along the way.</p></section>${liked.length?`<div class="track-grid">${liked.map(trackCard).join('')}</div>`:`<div class="empty-state"><div class="empty-icon">♡</div><h3>Your library starts here.</h3><p>Tap the heart on any track to save it here.</p><button class="btn primary" data-tab="discover">Explore music</button></div>`}`;
+}
+
+function renderArtist() {
+  if (!isArtist()) return `<section class="page-heading"><p class="eyebrow">ARTIST STUDIO</p><h1>Not quite on stage yet.</h1><p>Your artist account must be approved before you can access the studio.</p></section>`;
+  const total=state.artistTotals.reduce((sum,x)=>sum+Number(x.qualified_views||0),0);
+  const today=state.artistTotals.reduce((sum,x)=>sum+Number(x.views_today||0),0);
+  const rate=state.monetization?.usd_per_1000_qualified_views;
+  const estimated=rate===null||rate===undefined?null:(total*Number(rate)/1000);
+  return `<section class="dashboard-heading"><div><p class="eyebrow">ARTIST STUDIO</p><h1>Make your mark.</h1><p>Track your music's reach and manage your releases.</p></div><button class="btn subtle" id="artist-refresh">↻ Refresh</button></section>
+    <div class="metric-grid"><article class="metric"><span>Qualified views</span><strong>${total.toLocaleString('en-US')}</strong><small>Across your published tracks</small></article><article class="metric"><span>Views today</span><strong>${today.toLocaleString('en-US')}</strong><small>UTC day reporting</small></article><article class="metric"><span>Estimated earnings</span><strong>${estimated===null?'Not set':money(estimated)}</strong><small>${rate===null||rate===undefined?'Platform rate has not been configured':'Estimate only. Not a payable balance.'}</small></article></div>
+    <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">YOUR CATALOGUE</p><h2>Your releases</h2></div><span class="muted">${state.artistTracks.length} tracks</span></div>
+      ${state.artistTracks.length?`<div class="release-list">${state.artistTracks.map(t=>{const stats=state.artistTotals.find(x=>x.track_id===t.id);return `<div class="release-row"><div class="release-art">♫</div><div class="release-info"><b>${esc(t.title)}</b><span>${fmtTime(t.duration_seconds)} · ${Number(stats?.qualified_views||0).toLocaleString('en-US')} qualified views</span></div><span class="status ${t.status}">${esc(t.status)}</span>${t.rejection_note?`<small class="reject-note">${esc(t.rejection_note)}</small>`:''}</div>`}).join('')}</div>`:'<div class="empty-inline">You have not uploaded any tracks yet.</div>'}</section>
+    <section class="dashboard-section upload-panel"><div class="section-head"><div><p class="eyebrow">NEW RELEASE</p><h2>Upload a track</h2><p class="muted">Audio is stored privately. New submissions require admin approval before appearing publicly.</p></div></div>
+      <form id="artist-upload" class="upload-form"><label>Track title<input name="title" required maxlength="120" placeholder="Give your track a title"></label><label>Genre<select name="genre_id"><option value="">Choose a genre</option>${state.genres.map(g=>`<option value="${g.id}">${esc(g.name)}</option>`).join('')}</select></label><label>Description<textarea name="description" rows="3" maxlength="1000" placeholder="A little about this release"></textarea></label><div class="file-row"><label class="file-label">Audio file<input name="audio" type="file" accept="audio/*" required></label><label class="file-label">Cover artwork<input name="cover" type="file" accept="image/*"></label></div><button class="btn primary" type="submit">Submit track for review ↗</button></form></section>
+    <p class="dashboard-footnote">Payouts and account actions are currently disabled. Earnings shown here are estimates only and do not represent withdrawable funds.</p>`;
+}
+
+async function uploadTrack(event) {
+  event.preventDefault();
+  if (!isArtist()) return notify('Your artist account is not approved.');
+  const form=event.currentTarget, fd=new FormData(form), audio=fd.get('audio'), cover=fd.get('cover');
+  if (!audio || !audio.size) return notify('Choose an audio file first.');
+  if (audio.size>50*1024*1024) return notify('Audio files must be 50 MB or smaller.');
+  if (cover?.size>5*1024*1024) return notify('Cover artwork must be 5 MB or smaller.');
+  setBusy(true,'Uploading your release…');
+  try {
+    const userId=state.session.user.id, ext=(audio.name.split('.').pop()||'mp3').toLowerCase().replace(/[^a-z0-9]/g,'');
+    const audioPath=`${userId}/${crypto.randomUUID()}.${ext}`;
+    const {error:audioError}=await supabase.storage.from('track-audio').upload(audioPath,audio,{contentType:audio.type||'audio/mpeg',upsert:false});
+    if(audioError) throw audioError;
+    let coverPath=null;
+    if(cover?.size) {
+      const cext=(cover.name.split('.').pop()||'jpg').toLowerCase().replace(/[^a-z0-9]/g,'');
+      coverPath=`${userId}/${crypto.randomUUID()}.${cext}`;
+      const {error:coverError}=await supabase.storage.from('track-covers').upload(coverPath,cover,{contentType:cover.type||'image/jpeg',upsert:false});
+      if(coverError) throw coverError;
+    }
+    const audioEl=new Audio(); audioEl.src=URL.createObjectURL(audio);
+    const duration=await new Promise(resolve=>{audioEl.addEventListener('loadedmetadata',()=>resolve(Number.isFinite(audioEl.duration)?Math.round(audioEl.duration):null),{once:true});audioEl.addEventListener('error',()=>resolve(null),{once:true});setTimeout(()=>resolve(null),5000)});
+    const {error}=await supabase.from('tracks').insert({artist_id:userId,title:fd.get('title'),description:fd.get('description')||'',audio_path:audioPath,cover_path:coverPath,duration_seconds:duration,genre_id:fd.get('genre_id')||null,status:'pending'});
+    if(error) throw error;
+    form.reset(); await loadArtistDashboard(); render(); notify('Track submitted. It will appear after admin approval.');
+  } catch(error) { notify(getError(error)); }
+  finally { setBusy(false); }
+}
+
+function openArtistApplication() {
+  if (!state.session) {openAuth('signup');return;}
+  if (isArtist()) {state.activeTab='artist';loadArtistDashboard().then(render);return;}
+  if (state.profile?.artist_status==='pending') {notify('Your artist application is awaiting review.');return;}
+  showModal(`<div class="modal-head"><div><p class="eyebrow">JOIN THE ARTIST COMMUNITY</p><h2>Apply as an artist</h2></div><button class="icon-btn" data-close>×</button></div><form id="artist-app-form" class="form-stack"><label>Artist / stage name<input name="stage_name" required maxlength="100" placeholder="How listeners know you"></label><label>Short biography<textarea name="biography" rows="4" required maxlength="2000" placeholder="Tell us about your music"></textarea></label><label>Primary genre<select name="primary_genre"><option value="">Choose a genre</option>${state.genres.map(g=>`<option>${esc(g.name)}</option>`).join('')}</select></label><label>Social link (optional)<input name="social" type="url" placeholder="https://…"></label><button class="btn primary wide">Submit application</button></form>`);
+  document.querySelector('#artist-app-form').addEventListener('submit',submitArtistApplication);
+}
+async function submitArtistApplication(event) {
+  event.preventDefault(); const fd=new FormData(event.currentTarget);
+  setBusy(true,'Submitting your application…');
+  const links=fd.get('social')?{primary:fd.get('social')}:{};
+  const {error}=await supabase.rpc('submit_artist_application',{stage_name:fd.get('stage_name'),biography:fd.get('biography'),primary_genre:fd.get('primary_genre')||null,social_links:links});
+  setBusy(false);
+  if(error) return notify(getError(error));
+  closeModal(); await loadProfile(); render(); notify('Application submitted for review.');
+}
+
+function renderPlayerMarkup() {
+  if (!state.currentTrack) return '';
+  const t=state.currentTrack, playing=!state.audio.paused;
+  return `<div class="player"><div class="player-track"><div class="mini-cover">♫</div><div><b>${esc(t.title)}</b><span>${esc(state.artistNames[t.artist_id] || 'BlueNote artist')}</span></div></div><div class="player-controls"><button class="player-button" id="player-toggle">${playing?'Ⅱ':'▶'}</button><div class="seek-wrap"><span id="player-current">${fmtTime(state.audio.currentTime)}</span><input id="player-seek" type="range" min="0" max="${Number.isFinite(state.audio.duration)?state.audio.duration:100}" value="${state.audio.currentTime||0}"><span id="player-duration">${fmtTime(state.audio.duration||t.duration_seconds)}</span></div></div><button class="player-close" id="player-close">×</button></div>`;
+}
+function renderPlayer(){const el=document.querySelector('#player-wrap');if(el)el.innerHTML=renderPlayerMarkup();renderPlayerProgress();}
+function renderPlayerProgress(){
+  const seek=document.querySelector('#player-seek');if(seek&&!seek.matches(':active')){seek.max=Number.isFinite(state.audio.duration)?state.audio.duration:100;seek.value=state.audio.currentTime||0;}
+  const current=document.querySelector('#player-current');if(current)current.textContent=fmtTime(state.audio.currentTime);
+  const duration=document.querySelector('#player-duration');if(duration)duration.textContent=fmtTime(state.audio.duration||state.currentTrack?.duration_seconds);
+}
+function togglePlayback(){if(!state.currentTrack)return;if(state.audio.paused)state.audio.play().catch(e=>notify(getError(e)));else state.audio.pause();renderPlayer();}
+
+boot().catch(error=>{console.error(error);app.innerHTML=`<main class="setup"><h1>BlueNote couldn't load.</h1><p>${esc(getError(error))}</p><button class="btn primary" onclick="location.reload()">Try again</button></main>`;});
