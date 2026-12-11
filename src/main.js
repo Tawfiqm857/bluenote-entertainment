@@ -10,7 +10,7 @@ const state = {
   session: null, profile: null, tracks: [], genres: [], likes: new Set(),
   currentTrack: null, audio: new Audio(), signedUrl: null, viewSession: null,
   viewRecorded: false, viewTimer: null, activeTab: 'discover', loading: false,
-  artistTotals: [], artistTracks: [], applications: [], search: '', selectedGenre: 'all'
+  artistTotals: [], artistTracks: [], artistWithdrawals: [], monetization: null, applications: [], search: '', selectedGenre: 'all'
 };
 
 const app = document.querySelector('#app');
@@ -81,16 +81,18 @@ async function loadPublicData() {
 
 async function loadArtistDashboard() {
   if (!state.session || !isArtist()) return;
-  const [totals, tracks, settings] = await Promise.all([
+  const [totals, tracks, withdrawals] = await Promise.all([
     supabase.from('artist_track_view_totals').select('track_id,qualified_views,views_today').eq('artist_id',state.session.user.id),
     supabase.from('tracks').select('id,title,status,duration_seconds,created_at,cover_path,rejection_note').eq('artist_id',state.session.user.id).order('created_at',{ascending:false}),
-    supabase.from('platform_monetization_settings').select('currency_code,usd_per_1000_qualified_views,payouts_enabled,account_actions_enabled').maybeSingle()
+    supabase.from('withdrawal_requests').select('id,amount_usd,note,status,requested_at,admin_note').eq('artist_id',state.session.user.id).order('requested_at',{ascending:false})
   ]);
   if (totals.error) throw totals.error;
   if (tracks.error) throw tracks.error;
+  if (withdrawals.error) throw withdrawals.error;
   state.artistTotals = totals.data || [];
   state.artistTracks = tracks.data || [];
-  state.monetization = settings.data || null;
+  state.artistWithdrawals = withdrawals.data || [];
+  state.monetization = null;
 }
 
 async function getTrackUrl(track) {
@@ -219,7 +221,7 @@ function render() {
   app.innerHTML=`
     <div class="app-shell">
       <header class="topbar"><a class="brand" href="#" data-tab="discover"><span class="brand-mark">BN</span><span>BlueNote<span class="brand-light">.</span></span></a>
-        <nav class="main-nav"><button data-tab="discover" class="${state.activeTab==='discover'?'active':''}">Discover</button>${state.session?`<button data-tab="library" class="${state.activeTab==='library'?'active':''}">Your library</button>`:''}${isArtist()?`<button data-tab="artist" class="${state.activeTab==='artist'?'active':''}">Artist studio</button>`:''}</nav>
+        <nav class="main-nav"><button data-tab="discover" class="${state.activeTab==='discover'?'active':''}">Discover</button>${state.session?`<button data-tab="library" class="${state.activeTab==='library'?'active':''}">Your library</button>`:''}${isArtist()?`<button data-tab="artist" class="${state.activeTab==='artist'?'active':''}">Dashboard</button>`:''}</nav>
         <div class="top-actions">${user?`<span class="user-chip">${esc(user.display_name||user.username||'Listener')}</span><button class="btn subtle" id="signout">Sign out</button>`:`<button class="btn subtle" id="signin">Sign in</button><button class="btn primary" id="signup">Join free</button>`}</div>
       </header>
       <main class="main-content">${state.activeTab==='artist'?renderArtist():state.activeTab==='library'?renderLibrary():renderDiscover()}</main>
@@ -227,7 +229,7 @@ function render() {
       <div class="player-wrap" id="player-wrap">${renderPlayerMarkup()}</div>
       <div id="busy" class="busy" hidden></div><div id="toast" class="toast"></div><div id="modal-root"></div>
     </div>`;
-  document.querySelectorAll('[data-tab]').forEach(el=>el.addEventListener('click',e=>{e.preventDefault();state.activeTab=el.dataset.tab;render()}));
+  document.querySelectorAll('[data-tab]').forEach(el=>el.addEventListener('click',async e=>{e.preventDefault();state.activeTab=el.dataset.tab;if(state.activeTab==='artist'){try{await loadArtistDashboard();}catch(error){notify(getError(error));}}render()}));
   document.querySelector('#signin')?.addEventListener('click',()=>openAuth('signin'));
   document.querySelector('#signup')?.addEventListener('click',()=>openAuth('signup'));
   document.querySelector('#hero-join')?.addEventListener('click',()=>openAuth('signup'));
@@ -236,6 +238,10 @@ function render() {
   document.querySelectorAll('[data-like]').forEach(el=>el.addEventListener('click',()=>toggleLike(el.dataset.like)));
   document.querySelector('#artist-apply')?.addEventListener('click',openArtistApplication);
   document.querySelector('#artist-upload')?.addEventListener('submit',uploadTrack);
+  document.querySelector('#artist-profile-form')?.addEventListener('submit',updateArtistProfile);
+  document.querySelector('#artist-avatar')?.addEventListener('change',uploadArtistAvatar);
+  document.querySelector('#withdrawal-form')?.addEventListener('submit',submitWithdrawalRequest);
+  document.querySelector('#password-form')?.addEventListener('submit',changePassword);
   document.querySelector('#track-search')?.addEventListener('input',e=>{state.search=e.target.value;renderTrackGrid()});
   document.querySelector('#genre-filter')?.addEventListener('change',e=>{state.selectedGenre=e.target.value;renderTrackGrid()});
   document.querySelector('#player-toggle')?.addEventListener('click',togglePlayback);
@@ -270,20 +276,94 @@ function renderLibrary() {
 }
 
 function renderArtist() {
-  if (!isArtist()) return `<section class="page-heading"><p class="eyebrow">ARTIST STUDIO</p><h1>Not quite on stage yet.</h1><p>Your artist account must be approved before you can access the studio.</p></section>`;
+  if (!isArtist()) return `<section class="page-heading"><p class="eyebrow">ARTIST DASHBOARD</p><h1>Access pending.</h1><p>Your artist account must be approved before you can access the dashboard.</p></section>`;
   const total=state.artistTotals.reduce((sum,x)=>sum+Number(x.qualified_views||0),0);
   const today=state.artistTotals.reduce((sum,x)=>sum+Number(x.views_today||0),0);
   const rate=state.monetization?.usd_per_1000_qualified_views;
   const estimated=rate===null||rate===undefined?null:(total*Number(rate)/1000);
-  return `<section class="dashboard-heading"><div><p class="eyebrow">ARTIST STUDIO</p><h1>Make your mark.</h1><p>Track your music's reach and manage your releases.</p></div><button class="btn subtle" id="artist-refresh">↻ Refresh</button></section>
+  const profile=state.profile||{};
+  const avatar=profile.avatar_url||'';
+  return `<section class="dashboard-heading"><div><p class="eyebrow">YOUR ARTIST SPACE</p><h1>Welcome, ${esc(profile.display_name||profile.username||'Artist')}.</h1><p>Manage your artist identity, releases and account.</p></div><button class="btn subtle" id="artist-refresh">↻ Refresh</button></section>
+    <section class="dashboard-section profile-panel"><div class="section-head"><div><p class="eyebrow">YOUR IDENTITY</p><h2>Artist profile</h2><p class="muted">Keep your public artist details up to date.</p></div></div>
+      <div class="profile-editor"><div class="avatar-editor"><div class="avatar-preview">${avatar?'<img src="'+esc(avatar)+'" alt="Artist profile picture">':'<span>'+esc(initials(profile.display_name||profile.username||'Artist'))+'</span>'}</div><label class="btn subtle avatar-pick" for="artist-avatar">Change photo</label><input id="artist-avatar" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden><small>JPG, PNG, WebP or GIF. Max 5 MB.</small></div>
+      <form id="artist-profile-form" class="profile-form"><label>Artist / display name<input name="display_name" required maxlength="70" value="${esc(profile.display_name||'')}"></label><label>Username<input name="username" required maxlength="30" pattern="[A-Za-z0-9_]{3,30}" value="${esc(profile.username||'')}" placeholder="yourartistname"><small>3 to 30 characters. Letters, numbers and underscores.</small></label><label class="full-field">Biography<textarea name="bio" rows="4" maxlength="2000" placeholder="Tell listeners about your sound, story and influences...">${esc(profile.bio||'')}</textarea></label><button class="btn primary" type="submit">Save profile changes</button></form></div>
+    </section>
     <div class="metric-grid"><article class="metric"><span>Qualified views</span><strong>${total.toLocaleString('en-US')}</strong><small>Across your published tracks</small></article><article class="metric"><span>Views today</span><strong>${today.toLocaleString('en-US')}</strong><small>UTC day reporting</small></article><article class="metric"><span>Estimated earnings</span><strong>${estimated===null?'Not set':money(estimated)}</strong><small>${rate===null||rate===undefined?'Platform rate has not been configured':'Estimate only. Not a payable balance.'}</small></article></div>
-    <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">YOUR CATALOGUE</p><h2>Your releases</h2></div><span class="muted">${state.artistTracks.length} tracks</span></div>
-      ${state.artistTracks.length?`<div class="release-list">${state.artistTracks.map(t=>{const stats=state.artistTotals.find(x=>x.track_id===t.id);return `<div class="release-row"><div class="release-art">♫</div><div class="release-info"><b>${esc(t.title)}</b><span>${fmtTime(t.duration_seconds)} · ${Number(stats?.qualified_views||0).toLocaleString('en-US')} qualified views</span></div><span class="status ${t.status}">${esc(t.status)}</span>${t.rejection_note?`<small class="reject-note">${esc(t.rejection_note)}</small>`:''}</div>`}).join('')}</div>`:'<div class="empty-inline">You have not uploaded any tracks yet.</div>'}</section>
-    <section class="dashboard-section upload-panel"><div class="section-head"><div><p class="eyebrow">NEW RELEASE</p><h2>Upload a track</h2><p class="muted">Audio is stored privately. New submissions require admin approval before appearing publicly.</p></div></div>
+    <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">YOUR CATALOGUE</p><h2>My music</h2></div><span class="muted">${state.artistTracks.length} tracks</span></div>
+      ${state.artistTracks.length?`<div class="release-list">${state.artistTracks.map(t=>{const stats=state.artistTotals.find(x=>x.track_id===t.id);return `<div class="release-row"><div class="release-art">♫</div><div class="release-info"><b>${esc(t.title)}</b><span>${fmtTime(t.duration_seconds)} · ${Number(stats?.qualified_views||0).toLocaleString('en-US')} qualified views</span></div><span class="status ${t.status}">${esc(t.status)}</span>${t.rejection_note?`<small class="reject-note">${esc(t.rejection_note)}</small>`:''}</div>`}).join('')}</div>`:'<div class="empty-inline">You have not uploaded any tracks yet. Your releases will appear here.</div>'}</section>
+    <section class="dashboard-section upload-panel"><div class="section-head"><div><p class="eyebrow">NEW RELEASE</p><h2>Upload music</h2><p class="muted">Audio is stored privately. New submissions require admin approval before appearing publicly.</p></div></div>
       <form id="artist-upload" class="upload-form"><label>Track title<input name="title" required maxlength="120" placeholder="Give your track a title"></label><label>Genre<select name="genre_id"><option value="">Choose a genre</option>${state.genres.map(g=>`<option value="${g.id}">${esc(g.name)}</option>`).join('')}</select></label><label>Description<textarea name="description" rows="3" maxlength="1000" placeholder="A little about this release"></textarea></label><div class="file-row"><label class="file-label">Audio file<input name="audio" type="file" accept="audio/*" required></label><label class="file-label">Cover artwork<input name="cover" type="file" accept="image/*"></label></div><button class="btn primary" type="submit">Submit track for review ↗</button></form></section>
-    <p class="dashboard-footnote">Payouts and account actions are currently disabled. Earnings shown here are estimates only and do not represent withdrawable funds.</p>`;
+    <section class="dashboard-section withdrawal-panel"><div class="section-head"><div><p class="eyebrow">ARTIST PAYOUTS</p><h2>Withdrawal requests</h2><p class="muted">Requests are recorded for admin review. Transfers are not enabled yet.</p></div></div>
+      <form id="withdrawal-form" class="withdrawal-form"><label>Requested amount (USD)<input name="amount_usd" type="number" min="1" max="1000000" step="0.01" required placeholder="e.g. 25.00"></label><label>Note (optional)<textarea name="note" rows="2" maxlength="1000" placeholder="Add a note for the admin team"></textarea></label><button class="btn primary" type="submit">Submit withdrawal request</button></form>
+      <div class="withdrawal-list">${state.artistWithdrawals.length?state.artistWithdrawals.map(w=>`<div class="withdrawal-row"><div><b>${money(w.amount_usd)}</b><small>${new Date(w.requested_at).toLocaleDateString()}</small>${w.note?`<small>${esc(w.note)}</small>`:''}</div><span class="status ${esc(w.status)}">${esc(w.status)}</span>${w.admin_note?`<p class="admin-note">${esc(w.admin_note)}</p>`:''}</div>`).join(''):'<p class="empty-inline">No withdrawal requests yet.</p>'}</div>
+    </section>
+    <section class="dashboard-section security-panel"><div class="section-head"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2>Change password</h2><p class="muted">Choose a new password for your BlueNote account.</p></div></div><form id="password-form" class="password-form"><label>New password<input name="password" type="password" minlength="8" autocomplete="new-password" required placeholder="At least 8 characters"></label><label>Confirm new password<input name="confirm_password" type="password" minlength="8" autocomplete="new-password" required placeholder="Enter it again"></label><button class="btn subtle" type="submit">Update password</button></form></section>
+    <p class="dashboard-footnote">Payout transfers are currently disabled. Withdrawal requests are stored for review only and do not guarantee payment. Earnings are estimates only until the platform rate and payout process are configured.</p>`;
 }
 
+async function updateArtistProfile(event) {
+  event.preventDefault();
+  if(!isArtist()) return notify('Artist access is required.');
+  const fd=new FormData(event.currentTarget);
+  const username=String(fd.get('username')||'').trim().toLowerCase();
+  const display_name=String(fd.get('display_name')||'').trim();
+  const bio=String(fd.get('bio')||'').trim();
+  if(!/^[a-z0-9_]{3,30}$/.test(username)) return notify('Username must be 3 to 30 letters, numbers or underscores.');
+  setBusy(true,'Saving your artist profile…');
+  try {
+    const {error}=await supabase.from('profiles').update({display_name,username,bio,updated_at:new Date().toISOString()}).eq('id',state.session.user.id);
+    if(error) throw error;
+    await loadProfile(); render(); notify('Your artist profile has been updated.');
+  } catch(error) { notify(error.code==='23505'?'That username is already taken.':getError(error)); }
+  finally { setBusy(false); }
+}
+
+async function uploadArtistAvatar(event) {
+  const file=event.currentTarget.files?.[0];
+  if(!file) return;
+  if(file.size>5*1024*1024) {event.currentTarget.value='';return notify('Profile pictures must be 5 MB or smaller.');}
+  if(!['image/jpeg','image/png','image/webp','image/gif'].includes(file.type)) {event.currentTarget.value='';return notify('Choose a JPG, PNG, WebP or GIF image.');}
+  setBusy(true,'Uploading profile picture…');
+  try {
+    const ext=({ 'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif' })[file.type];
+    const path=`${state.session.user.id}/${crypto.randomUUID()}.${ext}`;
+    const {error:uploadError}=await supabase.storage.from('avatars').upload(path,file,{contentType:file.type,upsert:false});
+    if(uploadError) throw uploadError;
+    const {data}=supabase.storage.from('avatars').getPublicUrl(path);
+    const {error:updateError}=await supabase.from('profiles').update({avatar_url:data.publicUrl,updated_at:new Date().toISOString()}).eq('id',state.session.user.id);
+    if(updateError) throw updateError;
+    await loadProfile(); await loadArtistDashboard(); render(); notify('Profile picture updated.');
+  } catch(error) {notify(getError(error));}
+  finally {setBusy(false);}
+}
+
+async function submitWithdrawalRequest(event) {
+  event.preventDefault();
+  if(!isArtist()) return notify('Artist access is required.');
+  const fd=new FormData(event.currentTarget), amount=Number(fd.get('amount_usd'));
+  if(!Number.isFinite(amount)||amount<=0) return notify('Enter a valid amount greater than zero.');
+  setBusy(true,'Submitting withdrawal request…');
+  try {
+    const {error}=await supabase.from('withdrawal_requests').insert({artist_id:state.session.user.id,amount_usd:amount,note:String(fd.get('note')||'').trim(),status:'pending'});
+    if(error) throw error;
+    await loadArtistDashboard(); render(); notify('Your request has been submitted for admin review.');
+  } catch(error) {notify(getError(error));}
+  finally {setBusy(false);}
+}
+
+async function changePassword(event) {
+  event.preventDefault();
+  const form=event.currentTarget, fd=new FormData(form), password=String(fd.get('password')||''), confirm=String(fd.get('confirm_password')||'');
+  if(password.length<8) return notify('Use at least 8 characters for your password.');
+  if(password!==confirm) return notify('The passwords do not match.');
+  setBusy(true,'Updating your password…');
+  try {
+    const {error}=await supabase.auth.updateUser({password});
+    if(error) throw error;
+    form.reset(); notify('Password updated successfully.');
+  } catch(error) {notify(getError(error));}
+  finally {setBusy(false);}
+}
 async function uploadTrack(event) {
   event.preventDefault();
   if (!isArtist()) return notify('Your artist account is not approved.');
