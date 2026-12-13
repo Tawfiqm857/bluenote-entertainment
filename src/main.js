@@ -7,7 +7,7 @@ const configured = Boolean(SUPABASE_URL && SUPABASE_KEY);
 const supabase = configured ? createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 
 const state = {
-  session: null, profile: null, tracks: [], genres: [], likes: new Set(),
+  session: null, profile: null, tracks: [], genres: [], likes: new Set(), adminApplications: [], adminTracks: [], adminWithdrawals: [], authReady: false,
   currentTrack: null, audio: new Audio(), signedUrl: null, viewSession: null,
   viewRecorded: false, viewTimer: null, activeTab: 'discover', loading: false,
   artistTotals: [], artistTracks: [], artistWithdrawals: [], monetization: null, applications: [], search: '', selectedGenre: 'all'
@@ -40,14 +40,49 @@ async function boot() {
   if (!configured) { renderSetup(); return; }
   const { data: { session } } = await supabase.auth.getSession();
   state.session = session;
-  if (session) await loadProfile();
-  await loadPublicData();
-  supabase.auth.onAuthStateChange(async (_event, session) => {
-    state.session = session;
-    if (session) await loadProfile(); else state.profile = null;
-    await loadPublicData(); render();
+  await Promise.all([session ? loadProfile() : Promise.resolve(), loadPublicData()]);
+  state.authReady = true;
+  supabase.auth.onAuthStateChange((event, nextSession) => {
+    if (event === 'INITIAL_SESSION') return;
+    state.session = nextSession;
+    queueMicrotask(async () => {
+      try {
+        if (nextSession) await loadProfile(); else state.profile = null;
+        if (nextSession) await loadLikes(); else state.likes = new Set();
+        if (state.activeTab === 'admin' && isAdmin()) await loadAdminDashboard();
+        render();
+      } catch (error) { console.error('Session refresh failed:', error); notify(getError(error)); }
+    });
   });
   render();
+}
+
+async function loadLikes() {
+  if (!state.session) { state.likes = new Set(); return; }
+  const {data,error}=await supabase.from('track_likes').select('track_id').eq('user_id',state.session.user.id);
+  if(error) throw error; state.likes=new Set((data||[]).map(x=>x.track_id));
+}
+
+async function loadAdminDashboard() {
+  if (!isAdmin()) return;
+  const [apps,tracks,withdrawals]=await Promise.all([
+    supabase.from('artist_applications').select('id,user_id,stage_name,biography,primary_genre,status,submitted_at').eq('status','pending').order('submitted_at',{ascending:false}),
+    supabase.from('tracks').select('id,artist_id,title,description,duration_seconds,created_at').eq('status','pending').order('created_at',{ascending:false}),
+    supabase.from('withdrawal_requests').select('id,artist_id,amount_usd,note,status,requested_at').eq('status','pending').order('requested_at',{ascending:false})
+  ]);
+  for (const x of [apps,tracks,withdrawals]) if(x.error) throw x.error;
+  state.adminApplications=apps.data||[]; state.adminTracks=tracks.data||[]; state.adminWithdrawals=withdrawals.data||[];
+  const ids=[...new Set([...state.adminApplications.map(x=>x.user_id),...state.adminTracks.map(x=>x.artist_id),...state.adminWithdrawals.map(x=>x.artist_id)].filter(Boolean))];
+  if(ids.length){const {data,error}=await supabase.from('profiles').select('id,display_name,username').in('id',ids);if(error)throw error;state.adminNames=Object.fromEntries((data||[]).map(x=>[x.id,x.display_name||x.username||'Artist']));}
+}
+
+async function reviewApplication(id,decision){
+  setBusy(true,'Updating artist application…');
+  try{const {error}=await supabase.rpc('review_artist_application',{application_id:id,decision,note:null});if(error)throw error;await loadAdminDashboard();await loadPublicData();render();notify(`Application ${decision}.`);}catch(error){notify(getError(error));}finally{setBusy(false);}
+}
+async function reviewTrack(id,decision){
+  setBusy(true,'Updating track…');
+  try{const {error}=await supabase.rpc('review_track',{p_track_id:id,p_decision:decision,p_note:null});if(error)throw error;await loadAdminDashboard();await loadPublicData();render();notify(`Track ${decision}.`);}catch(error){notify(getError(error));}finally{setBusy(false);}
 }
 
 function renderSetup() {
@@ -73,10 +108,7 @@ async function loadPublicData() {
     const {data: artists} = await supabase.from('profiles').select('id,display_name,username').in('id', artistIds);
     state.artistNames = Object.fromEntries((artists || []).map(p => [p.id, p.display_name || p.username || 'BlueNote artist']));
   } else state.artistNames = {};
-  if (state.session) {
-    const {data: likes} = await supabase.from('track_likes').select('track_id').eq('user_id',state.session.user.id);
-    state.likes = new Set((likes || []).map(x => x.track_id));
-  } else state.likes = new Set();
+  await loadLikes();
 }
 
 async function loadArtistDashboard() {
@@ -174,11 +206,23 @@ async function toggleLike(trackId) {
 
 async function signIn(form) {
   const fd = new FormData(form);
-  setBusy(true,'Signing you in…');
-  const {error} = await supabase.auth.signInWithPassword({email:fd.get('email'),password:fd.get('password')});
-  setBusy(false);
-  if (error) return notify(getError(error));
-  closeModal(); notify('Welcome back.');
+  const identifier=String(fd.get('identifier')||'').trim();
+  const password=String(fd.get('password')||'');
+  if(!identifier||!password) return notify('Enter your email or username and password.');
+  setBusy(true,'Signing you in securely…');
+  try {
+    let result;
+    if(identifier.includes('@')) result=await supabase.auth.signInWithPassword({email:identifier.toLowerCase(),password});
+    else {
+      const {data,error}=await supabase.functions.invoke('username-login',{body:{username:identifier.toLowerCase(),password}});
+      if(error) throw error;
+      if(!data?.access_token||!data?.refresh_token) throw new Error('Invalid username or password.');
+      result=await supabase.auth.setSession({access_token:data.access_token,refresh_token:data.refresh_token});
+    }
+    if(result.error) throw result.error;
+    closeModal(); notify('Welcome back.');
+  } catch(error) { notify(getError(error)); }
+  finally { setBusy(false); }
 }
 async function signUp(form) {
   const fd = new FormData(form);
@@ -201,7 +245,7 @@ function openAuth(mode='signin') {
   showModal(`<div class="modal-head"><div><p class="eyebrow">YOUR MUSIC SPACE</p><h2>${signup?'Create an account':'Welcome back'}</h2></div><button class="icon-btn" data-close>×</button></div>
     <form id="auth-form" class="form-stack">
       ${signup?'<label>Your name<input name="display_name" required maxlength="70" placeholder="Display name"></label>':''}
-      <label>Email address<input name="email" type="email" required autocomplete="email" placeholder="you@example.com"></label>
+      <label>${signup?'Email address':'Email or username'}<input name="${signup?'email':'identifier'}" type="${signup?'email':'text'}" required autocomplete="${signup?'email':'username'}" placeholder="${signup?'you@example.com':'you@example.com or username'}"></label>
       <label>Password<input name="password" type="password" required minlength="8" autocomplete="${signup?'new-password':'current-password'}" placeholder="At least 8 characters"></label>
       <button class="btn primary wide" type="submit">${signup?'Create account':'Sign in'}</button>
     </form><p class="form-switch">${signup?'Already have an account?':'New to BlueNote?'} <button class="text-btn" id="switch-auth">${signup?'Sign in':'Create account'}</button></p>`);
@@ -220,16 +264,16 @@ function render() {
   const user=state.profile;
   app.innerHTML=`
     <div class="app-shell">
-      <header class="topbar"><a class="brand" href="#" data-tab="discover"><span class="brand-mark">BN</span><span>BlueNote<span class="brand-light">.</span></span></a>
-        <nav class="main-nav"><button data-tab="discover" class="${state.activeTab==='discover'?'active':''}">Discover</button>${state.session?`<button data-tab="library" class="${state.activeTab==='library'?'active':''}">Your library</button>`:''}${isArtist()?`<button data-tab="artist" class="${state.activeTab==='artist'?'active':''}">Dashboard</button>`:''}</nav>
+      <header class="topbar"><a class="brand" href="#" data-tab="discover"><img class="brand-logo" src="/bluenote-logo.png" alt="BlueNote Entertainment"><span>BlueNote<span class="brand-light">.</span></span></a>
+        <nav class="main-nav"><button data-tab="discover" class="${state.activeTab==='discover'?'active':''}">Discover</button>${state.session?`<button data-tab="library" class="${state.activeTab==='library'?'active':''}">Your library</button>`:''}${isArtist()?`<button data-tab="artist" class="${state.activeTab==='artist'?'active':''}">Dashboard</button>`:''}${isAdmin()?`<button data-tab="admin" class="${state.activeTab==='admin'?'active':''}">Admin</button>`:''}</nav>
         <div class="top-actions">${user?`<span class="user-chip">${esc(user.display_name||user.username||'Listener')}</span><button class="btn subtle" id="signout">Sign out</button>`:`<button class="btn subtle" id="signin">Sign in</button><button class="btn primary" id="signup">Join free</button>`}</div>
       </header>
-      <main class="main-content">${state.activeTab==='artist'?renderArtist():state.activeTab==='library'?renderLibrary():renderDiscover()}</main>
+      <main class="main-content">${state.activeTab==='admin'&&isAdmin()?renderAdmin():state.activeTab==='artist'?renderArtist():state.activeTab==='library'?renderLibrary():renderDiscover()}</main>
       <footer class="footer"><span>© ${new Date().getFullYear()} BlueNote Entertainment</span><span>Music moves us.</span></footer>
       <div class="player-wrap" id="player-wrap">${renderPlayerMarkup()}</div>
       <div id="busy" class="busy" hidden></div><div id="toast" class="toast"></div><div id="modal-root"></div>
     </div>`;
-  document.querySelectorAll('[data-tab]').forEach(el=>el.addEventListener('click',async e=>{e.preventDefault();state.activeTab=el.dataset.tab;if(state.activeTab==='artist'){try{await loadArtistDashboard();}catch(error){notify(getError(error));}}render()}));
+  document.querySelectorAll('[data-tab]').forEach(el=>el.addEventListener('click',async e=>{e.preventDefault();state.activeTab=el.dataset.tab;try{if(state.activeTab==='artist')await loadArtistDashboard();if(state.activeTab==='admin'&&isAdmin())await loadAdminDashboard();}catch(error){notify(getError(error));}render()}));
   document.querySelector('#signin')?.addEventListener('click',()=>openAuth('signin'));
   document.querySelector('#signup')?.addEventListener('click',()=>openAuth('signup'));
   document.querySelector('#hero-join')?.addEventListener('click',()=>openAuth('signup'));
@@ -248,7 +292,10 @@ function render() {
   document.querySelector('#player-close')?.addEventListener('click',()=>{state.audio.pause();state.audio.src='';state.currentTrack=null;renderPlayer()});
   document.querySelector('#player-seek')?.addEventListener('input',e=>{if(Number.isFinite(state.audio.duration))state.audio.currentTime=Number(e.target.value)});
   document.querySelector('#artist-refresh')?.addEventListener('click',async()=>{await loadArtistDashboard();render()});
+  document.querySelector('#admin-refresh')?.addEventListener('click',async()=>{try{await loadAdminDashboard();render();}catch(error){notify(getError(error));}});
   document.querySelector('#artist-app-form')?.addEventListener('submit',submitArtistApplication);
+  document.querySelectorAll('[data-review-app]').forEach(el=>el.addEventListener('click',()=>reviewApplication(el.dataset.reviewApp,el.dataset.decision)));
+  document.querySelectorAll('[data-review-track]').forEach(el=>el.addEventListener('click',()=>reviewTrack(el.dataset.reviewTrack,el.dataset.decision)));
   document.querySelectorAll('[data-tab]').forEach(el=>{});
   renderPlayer();
 }
@@ -273,6 +320,36 @@ function trackCard(t) {
 function renderLibrary() {
   const liked=state.tracks.filter(t=>state.likes.has(t.id));
   return `<section class="page-heading"><p class="eyebrow">YOUR PERSONAL COLLECTION</p><h1>Your library</h1><p>Tracks you have saved along the way.</p></section>${liked.length?`<div class="track-grid">${liked.map(trackCard).join('')}</div>`:`<div class="empty-state"><div class="empty-icon">♡</div><h3>Your library starts here.</h3><p>Tap the heart on any track to save it here.</p><button class="btn primary" data-tab="discover">Explore music</button></div>`}`;
+}
+
+function renderAdmin() {
+  const apps=state.adminApplications||[], tracks=state.adminTracks||[], withdrawals=state.adminWithdrawals||[];
+  const who=id=>esc(state.adminNames?.[id]||'BlueNote artist');
+  // Clearly labelled presentation fixtures. These are never inserted into Supabase.
+  const demo = {
+    members: 1248, artists: 86, published: 324, plays: 48290, revenue: 18420,
+    activity: [
+      ['Artist application received','Maya Rivers','8 min ago','pending'],
+      ['New single submitted','Midnight Drive · Kairo','24 min ago','pending'],
+      ['Artist profile approved','Alan Wicker','1 hr ago','approved'],
+      ['Withdrawal request received','Jordan Lee · $145.00','2 hrs ago','pending']
+    ],
+    topArtists: [['Alan Wicker', '18,420 plays', '$2,674'], ['Maya Rivers','12,860 plays','$1,940'], ['Kairo','9,740 plays','$1,220'], ['Nia Sol','8,310 plays','$980']],
+    tracks: [['Midnight Drive','Kairo','Afrobeats','Pending'],['Golden Hour','Nia Sol','R&B','Published'],['No Pressure','Alan Wicker','Pop','Published'],['City Lights','Maya Rivers','Afrobeats','Pending']]
+  };
+  return `<section class="dashboard-heading"><div><p class="eyebrow">BLUENOTE CONTROL ROOM</p><h1>Admin dashboard</h1><p>Platform overview, artist management and release operations.</p></div><button class="btn subtle" id="admin-refresh">↻ Refresh live queues</button></section>
+  <div class="demo-notice"><span class="demo-pulse"></span><div><b>Dashboard preview data</b><small>Sample figures and activity below are mock data for layout preview only. Live review queues remain connected to your database.</small></div><span class="demo-tag">DEMO DATA</span></div>
+  <section class="stats-grid admin-overview"><article class="stat-card"><span>Total members</span><strong>${demo.members.toLocaleString()}</strong><small>Sample platform figure</small></article><article class="stat-card"><span>Approved artists</span><strong>${demo.artists}</strong><small>Sample platform figure</small></article><article class="stat-card"><span>Published tracks</span><strong>${demo.published}</strong><small>Sample catalogue figure</small></article><article class="stat-card"><span>Track plays</span><strong>${demo.plays.toLocaleString()}</strong><small>Sample listening activity</small></article><article class="stat-card"><span>Platform revenue</span><strong>${money(demo.revenue)}</strong><small>Illustrative, not actual earnings</small></article><article class="stat-card"><span>Live pending items</span><strong>${apps.length+tracks.length+withdrawals.length}</strong><small>Actual pending database records</small></article></section>
+  <div class="admin-columns">
+    <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">PLATFORM PULSE</p><h2>Recent activity</h2></div><span class="demo-tag">SAMPLE</span></div>${demo.activity.map(a=>`<article class="activity-row"><span class="activity-dot ${a[3]}"></span><div><b>${esc(a[0])}</b><small>${esc(a[1])}</small></div><time>${esc(a[2])}</time></article>`).join('')}</section>
+    <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">ARTIST PERFORMANCE</p><h2>Top artists</h2></div><span class="demo-tag">SAMPLE</span></div>${demo.topArtists.map((a,i)=>`<article class="top-artist-row"><span class="rank">0${i+1}</span><div><b>${esc(a[0])}</b><small>${esc(a[1])}</small></div><strong>${esc(a[2])}</strong></article>`).join('')}</section>
+  </div>
+  <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">ARTIST PRICING & FEATURED RECORDS</p><h2>Artist account details</h2><p class="muted">Mock dashboard entry for the requested artist price.</p></div><span class="demo-tag">SAMPLE</span></div><article class="price-feature"><div class="artist-avatar-demo">AW</div><div class="price-artist-copy"><b>Alan Wicker</b><small>@alanwickersings · Artist · Approved</small><small>Membership ID: BN-2026-4785</small></div><div class="price-amount"><small>Listed price</small><strong>${money(2674)}</strong></div></article></section>
+  <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">CATALOGUE SNAPSHOT</p><h2>Recent track records</h2></div><span class="demo-tag">SAMPLE</span></div><div class="table-scroll"><table class="admin-table"><thead><tr><th>Track</th><th>Artist</th><th>Genre</th><th>Status</th></tr></thead><tbody>${demo.tracks.map(t=>`<tr><td><b>${esc(t[0])}</b></td><td>${esc(t[1])}</td><td>${esc(t[2])}</td><td><span class="status ${t[3].toLowerCase()}">${esc(t[3])}</span></td></tr>`).join('')}</tbody></table></div></section>
+  <section class="stats-grid live-queue-stats"><article class="stat-card"><span>Live pending artists</span><strong>${apps.length}</strong></article><article class="stat-card"><span>Live tracks awaiting review</span><strong>${tracks.length}</strong></article><article class="stat-card"><span>Live withdrawal requests</span><strong>${withdrawals.length}</strong></article></section>
+  <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">CREATOR ONBOARDING · LIVE DATA</p><h2>Artist applications</h2></div></div>${apps.length?apps.map(a=>`<article class="admin-row"><div><b>${esc(a.stage_name)}</b><small>${who(a.user_id)} · ${esc(a.primary_genre||'Genre not specified')}</small><p>${esc(a.biography||'')}</p></div><div class="admin-actions"><button class="btn primary" data-review-app="${a.id}" data-decision="approved">Approve</button><button class="btn subtle" data-review-app="${a.id}" data-decision="rejected">Decline</button></div></article>`).join(''):'<p class="empty-inline">No pending artist applications.</p>'}</section>
+  <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">RELEASE MODERATION · LIVE DATA</p><h2>Tracks awaiting approval</h2></div></div>${tracks.length?tracks.map(t=>`<article class="admin-row"><div><b>${esc(t.title)}</b><small>${who(t.artist_id)} · ${fmtTime(t.duration_seconds)}</small><p>${esc(t.description||'No description supplied.')}</p></div><div class="admin-actions"><button class="btn primary" data-review-track="${t.id}" data-decision="approved">Publish</button><button class="btn subtle" data-review-track="${t.id}" data-decision="rejected">Reject</button></div></article>`).join(''):'<p class="empty-inline">No tracks waiting for review.</p>'}</section>
+  <section class="dashboard-section"><div class="section-head"><div><p class="eyebrow">PAYOUT QUEUE · LIVE DATA</p><h2>Withdrawal requests</h2><p class="muted">Payout transfers remain disabled. These requests are view-only.</p></div></div>${withdrawals.length?withdrawals.map(w=>`<article class="admin-row"><div><b>${money(w.amount_usd)}</b><small>${who(w.artist_id)} · ${new Date(w.requested_at).toLocaleString()}</small><p>${esc(w.note||'No note supplied.')}</p></div><span class="status pending">Pending</span></article>`).join(''):'<p class="empty-inline">No pending withdrawal requests.</p>'}</section>`;
 }
 
 function renderArtist() {
