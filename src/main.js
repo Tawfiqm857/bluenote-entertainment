@@ -134,7 +134,7 @@ async function getTrackUrl(track) {
 }
 
 async function playTrack(track) {
-  if (!state.session) { notify('Sign in to play music.'); openAuth('signin'); return; }
+  // Published tracks are streamable by visitors; authentication is only needed for personal features.
   try {
     stopViewTimer();
     const url = await getTrackUrl(track);
