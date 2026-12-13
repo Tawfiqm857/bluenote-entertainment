@@ -39,3 +39,10 @@ The app expects the existing `track-audio` private bucket and `track-covers` pub
 - A real administrator account still needs to be assigned securely in Supabase.
 - Test signup, login, track playback, artist approval, uploads, view recording and analytics using dedicated test accounts before launch.
 - Supabase leaked-password protection and remaining security-linter findings should be reviewed before public launch.
+
+## Authentication and administration updates
+- Sign-in now accepts an email address or username. Username sign-in uses the Supabase `username-login` Edge Function; passwords are verified by Supabase Auth and account email addresses are not returned to the browser.
+- The admin account username is `bluenoteadmin`.
+- Admin users see an Admin navigation item with pending artist applications, track moderation, and a read-only withdrawal request queue.
+- Admin review actions use the existing `review_artist_application` and `review_track` database RPCs.
+- The Supabase project must have the `username-login` Edge Function deployed and the admin-only withdrawal read policy applied.
